@@ -1,0 +1,17 @@
+{
+  "layers" : [
+    {
+      "filename" : "Light.imagestacklayer"
+    },
+    {
+      "filename" : "Window.imagestacklayer"
+    },
+    {
+      "filename" : "Stars.imagestacklayer"
+    },
+    {
+      "filename" : "Back.imagestacklayer"
+    }
+  ],
+  "info" : {"author":"xcode","version":1}
+}

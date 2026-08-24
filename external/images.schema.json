@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://frameart.codekind.net/images.schema.json",
+  "title": "FrameArt published artwork catalog",
+  "description": "Authoritative artwork membership, display metadata, and image URLs keyed by stable artwork ID. Compatibility policy: clients decode only the fields they understand, so additive publisher changes (new top-level metadata, new artwork metadata, or new source-specific ID prefixes) MUST keep schemaVersion at 2. A breaking change that removes or changes the meaning/type of required fields MUST bump schemaVersion above 2 so already-shipped clients reject the payload and keep their last-known-good cache.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "updatedAt",
+    "artworks"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "description": "This client accepts version 2 payloads. Additive server changes remain version 2; incompatible changes must publish version 3 or later and will be rejected by this schema.",
+      "minimum": 2,
+      "maximum": 2
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "artworks": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/artwork"
+      }
+    }
+  },
+  "$defs": {
+    "artwork": {
+      "type": "object",
+      "required": [
+        "title",
+        "artist",
+        "year",
+        "medium",
+        "style",
+        "source",
+        "sourceUrl",
+        "license",
+        "orientation",
+        "width",
+        "height",
+        "dominantColors",
+        "mood",
+        "timeOfDay",
+        "full",
+        "thumbnail"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1
+        },
+        "year": {
+          "type": "integer"
+        },
+        "medium": {
+          "type": "string",
+          "minLength": 1
+        },
+        "style": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUrl": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1
+        },
+        "orientation": {
+          "type": "string",
+          "pattern": "^(landscape|portrait|square)$"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dominantColors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^#[0-9A-Fa-f]{6}$"
+          }
+        },
+        "mood": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeOfDay": {
+          "type": "string",
+          "minLength": 1
+        },
+        "full": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "thumbnail": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      }
+    }
+  }
+}

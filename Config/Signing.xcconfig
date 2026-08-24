@@ -1,0 +1,20 @@
+// No Apple Developer Team ID is committed: the tvOS Simulator needs none, and
+// device builds use each developer's own. To set yours, put a git-ignored
+// `DeveloperSettings.xcconfig` containing `DEVELOPMENT_TEAM = ABCDE12345` in
+// the repository root or any directory above it. Above is better -- one file
+// then covers every clone and `git worktree`.
+//
+// Xcode expands nothing in `#include` paths, so `$(SRCROOT)`, `$(HOME)`,
+// `$(USER)` and `~` are all literal and relative paths are the only option.
+// They resolve from this file's directory, so each rung below tries one more
+// level up; `#include?` is silent when absent and the last match wins.
+
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+
+#include? "../DeveloperSettings.xcconfig"
+#include? "../../DeveloperSettings.xcconfig"
+#include? "../../../DeveloperSettings.xcconfig"
+#include? "../../../../DeveloperSettings.xcconfig"
+#include? "../../../../../DeveloperSettings.xcconfig"
+#include? "../../../../../../DeveloperSettings.xcconfig"

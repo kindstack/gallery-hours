@@ -1,0 +1,376 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  # Dedupe the push-event and pull_request-event runs that both fire for the
+  # same branch (head_ref is set for PRs, ref_name for branch pushes). Without
+  # this they run concurrently and contend for the shared CoreSimulator host,
+  # which intermittently fails app launch ("unknown to FrontBoard").
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+# Least privilege: neither job writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests (tvOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        # SHA-pinned so a retagged action can't change what runs here.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select newest Xcode (tvOS 18+ SDK required)
+        run: |
+          set -euo pipefail
+          # This project targets tvOS 18.0 (Package.swift + TVOS_DEPLOYMENT_TARGET),
+          # which needs an Xcode whose tvOS SDK is >= 18. The runner's *default*
+          # Xcode is usually recent enough, but explicitly pick the newest
+          # /Applications/Xcode*.app by version and verify its tvOS SDK.
+          best=""
+          best_ver=0
+          for app in /Applications/Xcode*.app; do
+            dev="$app/Contents/Developer"
+            [ -d "$dev" ] || continue
+            ver=$(/usr/bin/defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo 0)
+            major=${ver%%.*}
+            if [ "${major:-0}" -ge "$best_ver" ]; then
+              best_ver=$major
+              best="$dev"
+            fi
+          done
+          if [ -z "$best" ]; then
+            echo "No Xcode found under /Applications" >&2
+            exit 1
+          fi
+          echo "Selecting $best (Xcode major $best_ver)"
+          sudo xcode-select -switch "$best"
+          # Fail fast with a clear message if no installed Xcode has a tvOS 18+ SDK.
+          sdk=$(xcodebuild -showsdks 2>/dev/null | sed -n 's/.*appletvsimulator\([0-9][0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -1)
+          echo "Newest tvOS simulator SDK available: ${sdk:-none}"
+          sdk_major=${sdk%%.*}
+          if [ -z "${sdk_major:-}" ] || [ "${sdk_major:-0}" -lt 18 ]; then
+            echo "::error::No installed Xcode provides a tvOS 18+ SDK (found '${sdk:-none}'). This project requires tvOS 18." >&2
+            exit 1
+          fi
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Ensure a tvOS simulator runtime is available
+        run: |
+          # GitHub-hosted macOS runners ship a tvOS platform + simulator, but if
+          # the runtime image isn't preinstalled, download it on demand.
+          if ! xcrun simctl list runtimes | grep -qi 'tvOS'; then
+            echo "No tvOS runtime found; attempting to download one..."
+            xcodebuild -downloadPlatform tvOS || true
+          fi
+          xcrun simctl list runtimes | grep -i tvOS || true
+
+      - name: Pick a tvOS simulator destination
+        id: dest
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available --json | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ids=[dev['udid'] for rt,devs in d.items() if 'tvOS' in rt for dev in devs if dev.get('isAvailable')]; print(ids[0] if ids else '')")
+          if [ -z "$UDID" ]; then
+            echo "No available tvOS simulator; falling back to generic name."
+            echo "destination=platform=tvOS Simulator,name=Apple TV,OS=latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using tvOS simulator $UDID"
+            # Pre-boot so the host-app test bundle installs/launches reliably;
+            # a cold launch during `xcodebuild test` occasionally races with
+            # FrontBoard and fails with "unknown to FrontBoard".
+            xcrun simctl boot "$UDID" || true
+            xcrun simctl bootstatus "$UDID" -b || true
+            echo "destination=platform=tvOS Simulator,id=$UDID" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests and collect coverage
+        id: unit_tests
+        run: |
+          set -euo pipefail
+          RESULT_BUNDLE="$RUNNER_TEMP/FrameArtUnitTests.xcresult"
+          run_tests() {
+            rm -rf "$RESULT_BUNDLE"
+            xcodebuild test \
+              -project FrameArt.xcodeproj \
+              -scheme "Gallery Hours" \
+              -only-testing:FrameArtTests \
+              -destination "${{ steps.dest.outputs.destination }}" \
+              -enableCodeCoverage YES \
+              -resultBundlePath "$RESULT_BUNDLE" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM=""
+          }
+          # Retry once to absorb transient simulator-launch flakes; a genuine
+          # test failure will fail on both attempts.
+          if ! run_tests; then
+            echo "First attempt failed; retrying once..."
+            run_tests
+          fi
+
+          COVERAGE_JSON="$RUNNER_TEMP/FrameArtCoverage.json"
+          COVERAGE_TEXT="$RUNNER_TEMP/FrameArtCoverage.txt"
+          xcrun xccov view --report --json "$RESULT_BUNDLE" > "$COVERAGE_JSON"
+          xcrun xccov view --report --only-targets "$RESULT_BUNDLE" | tee "$COVERAGE_TEXT"
+
+          {
+            echo "### Code coverage"
+            echo
+            echo '```text'
+            cat "$COVERAGE_TEXT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate live image endpoint contract
+        if: ${{ always() && steps.dest.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://frameart.codekind.net/images.json"
+          RESULT_BUNDLE="$RUNNER_TEMP/FrameArtLiveEndpointContract.xcresult"
+
+          echo "Probing live artwork catalog endpoint before running the schema contract test..."
+          curl --retry 2 --retry-delay 2 --retry-all-errors --connect-timeout 10 --max-time 30 \
+            --fail -sS -o /dev/null -w 'Live endpoint probe: HTTP %{http_code}, %{size_download} bytes\n' \
+            "$ENDPOINT"
+
+          run_contract_test() {
+            rm -rf "$RESULT_BUNDLE"
+            FRAMEART_RUN_LIVE_IMAGE_CONTRACT_TEST=1 xcodebuild test \
+              -project FrameArt.xcodeproj \
+              -scheme "Gallery Hours" \
+              -only-testing:FrameArtTests \
+              -destination "${{ steps.dest.outputs.destination }}" \
+              -resultBundlePath "$RESULT_BUNDLE" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) FRAMEART_LIVE_IMAGE_CONTRACT_TEST'
+
+            xcrun xcresulttool get test-results tests --path "$RESULT_BUNDLE" > "$RUNNER_TEMP/FrameArtLiveEndpointContractTests.json"
+            python3 - "$RUNNER_TEMP/FrameArtLiveEndpointContractTests.json" <<'PY'
+          import json
+          import sys
+
+          expected = "FrameArtTests/ArtworkImageConfigurationTests/liveEndpointMatchesSchema()"
+
+          with open(sys.argv[1], "r", encoding="utf-8") as handle:
+              payload = json.load(handle)
+
+          def walk(node):
+              if node.get("nodeIdentifier") == expected:
+                  return node
+              for child in node.get("children", []):
+                  match = walk(child)
+                  if match is not None:
+                      return match
+              return None
+
+          match = None
+          for root in payload.get("testNodes", []):
+              match = walk(root)
+              if match is not None:
+                  break
+
+          if match is None:
+              print(f"::error::Live endpoint contract test did not appear in the xcresult ({expected}).", file=sys.stderr)
+              sys.exit(1)
+
+          result = match.get("result")
+          print(f"Live endpoint schema contract result: {result}")
+          if result != "Passed":
+              print(f"::error::Live endpoint contract test result was {result}, expected Passed.", file=sys.stderr)
+              sys.exit(1)
+          PY
+          }
+
+          # Retry once after a successful probe so a single transient network or
+          # simulator hiccup does not fail CI, while persistent reachability or
+          # schema violations still produce a red, clearly named step.
+          if ! run_contract_test; then
+            echo "First live endpoint contract attempt failed; retrying once..."
+            run_contract_test
+          fi
+
+      - name: Run FrameArt Release UI smoke test
+        if: ${{ always() && steps.dest.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          run_tests() {
+            xcodebuild test \
+              -project FrameArt.xcodeproj \
+              -scheme FrameArtReleaseUITests \
+              -configuration Release \
+              -only-testing:FrameArtUITests/FrameArtUITests/testAppLaunchesAndOpensSettings \
+              -destination "${{ steps.dest.outputs.destination }}" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM=""
+          }
+          run_tests || { echo "First attempt failed; retrying once..."; run_tests; }
+
+      - name: Enforce coverage thresholds
+        if: ${{ always() && steps.unit_tests.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          COVERAGE_JSON="$RUNNER_TEMP/FrameArtCoverage.json"
+
+          validate_coverage() {
+            local target="$1"
+            local minimum="$2"
+            if ! jq -e \
+              --arg target "$target" \
+              --argjson minimum "$minimum" \
+              '
+                [.targets[] | select(.name == $target)] as $matches
+                | ($matches | length) == 1
+                  and $matches[0].executableLines > 0
+                  and $matches[0].lineCoverage >= $minimum
+              ' "$COVERAGE_JSON" > /dev/null; then
+              actual=$(jq -r \
+                --arg target "$target" \
+                '.targets[] | select(.name == $target) | (.lineCoverage * 100)' \
+                "$COVERAGE_JSON")
+              echo "::error::$target coverage ${actual:-missing}% is below the required $minimum fraction." >&2
+              exit 1
+            fi
+          }
+
+          # "Gallery Hours.app" is the pure SwiftUI @main app shell (one source
+          # file, FrameArtApp.swift). 21 of its executable lines are structurally
+          # unreachable from unit tests: the .onChange and .onOpenURL scene
+          # modifier closures cannot run without launching the app, and the
+          # #if DEBUG launch-argument hooks exist only for the UI tests, which
+          # this run intentionally excludes via -only-testing:FrameArtTests.
+          #
+          # That puts the ceiling at ~84.6% (115/136), so any threshold above
+          # it can never pass. Do NOT pin this to the measured ceiling: doing
+          # that made CI red the moment an unrelated change removed a covered
+          # line from the shell. 0.80 leaves roughly six lines of slack while
+          # still failing on a genuine regression.
+          validate_coverage "Gallery Hours.app" 0.80
+          validate_coverage "FrameArtCore.framework" 0.80
+          validate_coverage "FrameArtKit.framework" 0.25
+
+  release-build:
+    name: Release build and submission checks
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        # SHA-pinned so a retagged action can't change what runs here.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select newest Xcode (tvOS 18+ SDK required)
+        run: |
+          set -euo pipefail
+          best=""
+          best_ver=0
+          for app in /Applications/Xcode*.app; do
+            dev="$app/Contents/Developer"
+            [ -d "$dev" ] || continue
+            ver=$(/usr/bin/defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo 0)
+            major=${ver%%.*}
+            if [ "${major:-0}" -ge "$best_ver" ]; then
+              best_ver=$major
+              best="$dev"
+            fi
+          done
+          if [ -z "$best" ]; then
+            echo "No Xcode found under /Applications" >&2
+            exit 1
+          fi
+          sudo xcode-select -switch "$best"
+          sdk=$(xcodebuild -showsdks 2>/dev/null | sed -n 's/.*appletvos\([0-9][0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -1)
+          sdk_major=${sdk%%.*}
+          if [ -z "${sdk_major:-}" ] || [ "${sdk_major:-0}" -lt 18 ]; then
+            echo "::error::No installed Xcode provides a tvOS 18+ SDK (found '${sdk:-none}')." >&2
+            exit 1
+          fi
+
+      - name: Build unsigned Release for Apple TV
+        run: |
+          xcodebuild build \
+            -project FrameArt.xcodeproj \
+            -scheme "Gallery Hours" \
+            -configuration Release \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath "$RUNNER_TEMP/FrameArtRelease" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Validate submission-sensitive bundle contents
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/FrameArtRelease/Build/Products/Release-appletvos/Gallery Hours.app"
+          APP_BINARY="$APP/Gallery Hours"
+          EXTENSION="$APP/PlugIns/TopShelfExtension.appex"
+          CORE_BINARY="$APP/Frameworks/FrameArtCore.framework/FrameArtCore"
+          KIT_BINARY="$APP/Frameworks/FrameArtKit.framework/FrameArtKit"
+          CORE_FRAMEWORK="$APP/Frameworks/FrameArtCore.framework"
+          APP_PRIVACY="$APP/PrivacyInfo.xcprivacy"
+          EXTENSION_PRIVACY="$EXTENSION/PrivacyInfo.xcprivacy"
+          DEBUG_UI_PATTERN='Debug Panel|debugModeToggle|Simulate (No )?Presence|Reset Overrides|Lux Override|Queue:'
+
+          test -x "$APP_BINARY"
+          test -d "$EXTENSION"
+          test -x "$CORE_BINARY"
+          test -x "$KIT_BINARY"
+          test "$(plutil -extract ITSAppUsesNonExemptEncryption raw "$APP/Info.plist")" = "false"
+          test "$(plutil -extract MinimumOSVersion raw "$APP/Info.plist")" = "18.0"
+          plutil -lint "$APP_PRIVACY" "$EXTENSION_PRIVACY"
+          grep -q "CA92.1" "$APP_PRIVACY"
+          grep -q "E174.1" "$APP_PRIVACY"
+          grep -q "CA92.1" "$EXTENSION_PRIVACY"
+
+          if [ "$(find "$APP" -name 'images.json' -type f | wc -l | tr -d ' ')" != "0" ]; then
+            echo "::error::images.json must not ship in the app bundle; the runtime catalog must be downloaded." >&2
+            find "$APP" -name 'images.json' -type f >&2
+            exit 1
+          fi
+
+          if [ "$(find "$APP" -name 'images.schema.json' -type f | wc -l | tr -d ' ')" != "1" ] \
+            || [ ! -f "$CORE_FRAMEWORK/images.schema.json" ]; then
+            echo "::error::Exactly one images.schema.json must ship, inside FrameArtCore.framework." >&2
+            find "$APP" -name 'images.schema.json' -type f >&2
+            exit 1
+          fi
+
+          if find "$APP" -name 'landscape_catalog.json' -type f -print -quit | grep -q .; then
+            echo "::error::landscape_catalog.json must not ship in the app bundle; catalog metadata must be downloaded." >&2
+            find "$APP" -name 'landscape_catalog.json' -type f >&2
+            exit 1
+          fi
+
+          if find "$APP" -name 'met-*.jpg' -type f -print -quit | grep -q .; then
+            echo "::error::Bundled Met artwork images must not ship in the app bundle; artwork must stream from The Met CDN or cache." >&2
+            find "$APP" -name 'met-*.jpg' -type f >&2
+            exit 1
+          fi
+
+          if strings "$APP_BINARY" "$CORE_BINARY" "$KIT_BINARY" \
+            | grep -Eq "$DEBUG_UI_PATTERN"; then
+            echo "::error::Debug-only UI strings are present in the Release binary." >&2
+            exit 1
+          fi

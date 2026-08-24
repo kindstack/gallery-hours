@@ -1,0 +1,19 @@
+.DS_Store
+DerivedData/
+.build/
+build/
+*.xcarchive
+*.ipa
+*.xcworkspace
+xcuserdata/
+*.xcuserstate
+.swiftpm/
+
+# Local signing material and secrets. Never commit these.
+DeveloperSettings.xcconfig
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.cer
+*.certSigningRequest
+.env

@@ -1,0 +1,158 @@
+name: FrameArt
+options:
+  bundleIdPrefix: net.codekind
+  deploymentTarget:
+    tvOS: "18.0"
+  xcodeVersion: "26.4"
+  generateEmptyDirectories: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+
+# Signing lives in Config/Signing.xcconfig so no Team ID is committed.
+# Target-level settings would win over it, so don't set DEVELOPMENT_TEAM below.
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
+
+schemes:
+  "Gallery Hours":
+    build:
+      targets:
+        FrameArt: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - FrameArtTests
+        - FrameArtUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  FrameArtReleaseUITests:
+    build:
+      targets:
+        FrameArt: all
+        FrameArtUITests:
+          - test
+    test:
+      config: Release
+      targets:
+        - FrameArtUITests
+
+targets:
+  FrameArtCore:
+    type: framework
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: FrameArtKit/Sources/FrameArtCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart.core
+        GENERATE_INFOPLIST_FILE: "YES"
+        SKIP_INSTALL: "YES"
+
+  FrameArtKit:
+    type: framework
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: FrameArtKit/Sources/FrameArtKit
+    dependencies:
+      - target: FrameArtCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart.kit
+        GENERATE_INFOPLIST_FILE: "YES"
+        SKIP_INSTALL: "YES"
+
+  FrameArt:
+    type: application
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: FrameArt/App
+      - path: FrameArt/Assets.xcassets
+      - path: FrameArt/PrivacyInfo.xcprivacy
+    dependencies:
+      - target: FrameArtKit
+      - target: FrameArtCore
+      - target: TopShelfExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart
+        # The app ships as "Gallery Hours", so the built product, its binary and
+        # the Xcode Organizer entry all carry that name. The Swift module stays
+        # FrameArt because the test target does `import FrameArt`, and a module
+        # name cannot contain a space anyway.
+        PRODUCT_NAME: "Gallery Hours"
+        PRODUCT_MODULE_NAME: FrameArt
+        INFOPLIST_FILE: FrameArt/Info.plist
+        CODE_SIGN_ENTITLEMENTS: FrameArt/FrameArt.entitlements
+        CODE_SIGNING_REQUIRED: "YES"
+        CODE_SIGNING_ALLOWED: "YES"
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon"
+    entitlements:
+      path: FrameArt/FrameArt.entitlements
+      properties:
+        com.apple.developer.homekit: true
+
+  FrameArtTests:
+    type: bundle.unit-test
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: FrameArtTests
+      - path: external/images.json
+        buildPhase: resources
+      - path: external/images.schema.json
+        buildPhase: resources
+    dependencies:
+      - target: FrameArt
+      - target: FrameArtKit
+      - target: FrameArtCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Gallery Hours.app/Gallery Hours"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+  FrameArtUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: FrameArtUITests
+    dependencies:
+      - target: FrameArt
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart.uitests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: FrameArt
+
+  TopShelfExtension:
+    type: app-extension
+    platform: tvOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: TopShelfExtension
+    dependencies:
+      - target: FrameArtCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.codekind.frameart.TopShelf
+        INFOPLIST_FILE: TopShelfExtension/Info.plist
+        CODE_SIGNING_REQUIRED: "YES"
+        CODE_SIGNING_ALLOWED: "YES"
+        GENERATE_INFOPLIST_FILE: "NO"
